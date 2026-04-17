@@ -39,6 +39,19 @@
  *   - remember whether the soft-limit warning was already emitted
  *   - include `struct list_head` linkage
  * ============================================================== */
+ 
+ // structure to track each container process
+struct monitor_entry {
+    pid_t pid;
+    char container_id[MONITOR_NAME_LEN];
+
+    unsigned long soft_limit;
+    unsigned long hard_limit;
+
+    int soft_limit_triggered; // to avoid repeated logs
+
+    struct list_head list;
+};
 
 
 /* ==============================================================
@@ -58,6 +71,11 @@ static struct timer_list monitor_timer;
 static dev_t dev_num;
 static struct cdev c_dev;
 static struct class *cl;
+
+// linked list of monitored processes
+static LIST_HEAD(monitor_list);
+// mutex for safe access
+static DEFINE_MUTEX(monitor_lock);
 
 /* ---------------------------------------------------------------
  * Provided: RSS Helper
@@ -143,7 +161,60 @@ static void timer_callback(struct timer_list *t)
      *   - enforce hard limit and then remove the entry
      *   - avoid use-after-free while deleting during iteration
      * ============================================================== */
+     
+     // implemented kernel-level memory monitoring using a timer. When RSS crosses soft limit, we log a warning. When it crosses hard limit, we send SIGKILL. In some cases, Linux OOM killer may also trigger due to aggressive memory allocation.
+     
+    // pointers to iterate through the linked list safely
+    struct monitor_entry *entry, *tmp;
 
+    // lock the list so no race condition with ioctl (add/remove)
+    mutex_lock(&monitor_lock);
+
+    // iterate safely because we might delete nodes while traversing
+    list_for_each_entry_safe(entry, tmp, &monitor_list, list) {
+
+        // get current memory usage (RSS) of the process
+        long rss = get_rss_bytes(entry->pid);
+
+        // if process no longer exists, remove it from list
+        if (rss < 0) {
+            list_del(&entry->list);
+            kfree(entry);
+            continue;
+        }
+
+        // check soft limit (only trigger once)
+        if (!entry->soft_limit_triggered &&
+            rss > entry->soft_limit) {
+
+            // log warning in kernel logs (dmesg)
+            log_soft_limit_event(entry->container_id,
+                                 entry->pid,
+                                 entry->soft_limit,
+                                 rss);
+
+            // mark so we don't spam logs repeatedly
+            entry->soft_limit_triggered = 1;
+        }
+
+        // check hard limit → kill process immediately
+        if (rss > entry->hard_limit) {
+
+            kill_process(entry->container_id,
+                         entry->pid,
+                         entry->hard_limit,
+                         rss);
+
+            // remove from list after killing
+            list_del(&entry->list);
+            kfree(entry);
+        }
+    }
+
+    // unlock after done with list
+    mutex_unlock(&monitor_lock);
+
+    // restart timer to run again after 1 second
     mod_timer(&monitor_timer, jiffies + CHECK_INTERVAL_SEC * HZ);
 }
 
@@ -179,7 +250,26 @@ static long monitor_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
          *   - validate allocation and limits
          *   - insert into the shared list under the chosen lock
          * ============================================================== */
+            struct monitor_entry *entry;
 
+          // allocate memory
+          entry = kmalloc(sizeof(*entry), GFP_KERNEL);
+          if (!entry)
+              return -ENOMEM;
+
+          // fill values
+          entry->pid = req.pid;
+          entry->soft_limit = req.soft_limit_bytes;
+          entry->hard_limit = req.hard_limit_bytes;
+          entry->soft_limit_triggered = 0;
+
+          strncpy(entry->container_id, req.container_id, MONITOR_NAME_LEN);
+
+          // add to list safely
+          mutex_lock(&monitor_lock);
+          list_add(&entry->list, &monitor_list);
+          mutex_unlock(&monitor_lock);
+        
         return 0;
     }
 
@@ -195,8 +285,21 @@ static long monitor_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
      *   - remove the matching entry safely if found
      *   - return status indicating whether a matching entry was removed
      * ============================================================== */
+     struct monitor_entry *entry, *tmp;
 
-    return -ENOENT;
+      mutex_lock(&monitor_lock);
+
+      list_for_each_entry_safe(entry, tmp, &monitor_list, list) {
+          if (entry->pid == req.pid) {
+              list_del(&entry->list);
+              kfree(entry);
+              mutex_unlock(&monitor_lock);
+              return 0;
+          }
+      }
+
+      mutex_unlock(&monitor_lock);
+      return -ENOENT;
 }
 
 /* --- Provided: file operations --- */
@@ -245,7 +348,14 @@ static int __init monitor_init(void)
 /* --- Provided: Module Exit --- */
 static void __exit monitor_exit(void)
 {
-    del_timer_sync(&monitor_timer);
+    /* del_timer_sync() was removed in kernel 6.15 and replaced with
+     * timer_delete_sync(). We use a version check so the code still
+     * compiles on older kernels too (for portability). */
+    #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 15, 0)
+        timer_delete_sync(&monitor_timer);
+    #else
+        del_timer_sync(&monitor_timer);
+    #endif
 
     /* ==============================================================
      * TODO 6: Free all remaining monitored entries.
@@ -254,6 +364,17 @@ static void __exit monitor_exit(void)
      *   - remove and free every list node safely
      *   - leave no leaked state on module unload
      * ============================================================== */
+     
+     struct monitor_entry *entry, *tmp;
+
+      mutex_lock(&monitor_lock);
+
+      list_for_each_entry_safe(entry, tmp, &monitor_list, list) {
+          list_del(&entry->list);
+          kfree(entry);
+      }
+
+      mutex_unlock(&monitor_lock);
 
     cdev_del(&c_dev);
     device_destroy(cl, dev_num);

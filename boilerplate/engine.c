@@ -128,6 +128,14 @@ typedef struct {
     container_record_t *containers;
 } supervisor_ctx_t;
 
+// used to pass data safely to producer thread and to avoid race conditions by passing thread-safe arguments instead of using shared stack variables.
+typedef struct {
+    int fd;
+    char container_id[CONTAINER_ID_LEN];
+    supervisor_ctx_t *ctx;
+} producer_args_t;
+
+
 static void usage(const char *prog)
 {
     fprintf(stderr,
@@ -262,6 +270,53 @@ static int bounded_buffer_init(bounded_buffer_t *buffer)
     return 0;
 }
 
+
+    // global pointer so signal handler can access supervisor data
+    static supervisor_ctx_t *global_ctx = NULL;
+
+
+    // ---------------- SIGNAL HANDLER ----------------
+    void handle_sigchld(int sig)
+    {
+        (void)sig;
+
+        int status;
+        pid_t pid;
+
+        // reap all finished child processes
+        while ((pid = waitpid(-1, &status, WNOHANG)) > 0) {
+
+            pthread_mutex_lock(&global_ctx->metadata_lock);
+
+            container_record_t *curr = global_ctx->containers;
+
+            while (curr) {
+                if (curr->host_pid == pid) {
+
+                    // check exit type
+                    if (WIFEXITED(status)) {
+                        curr->state = CONTAINER_EXITED;
+                        curr->exit_code = WEXITSTATUS(status);
+                    }
+                    else if (WIFSIGNALED(status)) {
+                        curr->state = CONTAINER_KILLED;
+                        curr->exit_signal = WTERMSIG(status);
+                    }
+
+                    printf("Container %s exited (PID %d)\n",
+                           curr->id, pid);
+
+                    break;
+                }
+                curr = curr->next;
+            }
+
+            pthread_mutex_unlock(&global_ctx->metadata_lock);
+        }
+    }
+
+
+
 static void bounded_buffer_destroy(bounded_buffer_t *buffer)
 {
     pthread_cond_destroy(&buffer->not_full);
@@ -289,11 +344,30 @@ static void bounded_buffer_begin_shutdown(bounded_buffer_t *buffer)
  */
 int bounded_buffer_push(bounded_buffer_t *buffer, const log_item_t *item)
 {
-    (void)buffer;
-    (void)item;
-    return -1;
-}
+    pthread_mutex_lock(&buffer->mutex);
 
+    // wait if buffer is full
+    while (buffer->count == LOG_BUFFER_CAPACITY && !buffer->shutting_down) {
+        pthread_cond_wait(&buffer->not_full, &buffer->mutex);
+    }
+
+    // if shutting down, stop
+    if (buffer->shutting_down) {
+        pthread_mutex_unlock(&buffer->mutex);
+        return -1;
+    }
+
+    // insert item
+    buffer->items[buffer->tail] = *item;
+    buffer->tail = (buffer->tail + 1) % LOG_BUFFER_CAPACITY;
+    buffer->count++;
+
+    // signal consumer that buffer has data
+    pthread_cond_signal(&buffer->not_empty);
+
+    pthread_mutex_unlock(&buffer->mutex);
+    return 0;
+}
 /*
  * TODO:
  * Implement consumer-side removal from the bounded buffer.
@@ -305,9 +379,29 @@ int bounded_buffer_push(bounded_buffer_t *buffer, const log_item_t *item)
  */
 int bounded_buffer_pop(bounded_buffer_t *buffer, log_item_t *item)
 {
-    (void)buffer;
-    (void)item;
-    return -1;
+    pthread_mutex_lock(&buffer->mutex);
+
+    // wait if buffer is empty
+    while (buffer->count == 0 && !buffer->shutting_down) {
+        pthread_cond_wait(&buffer->not_empty, &buffer->mutex);
+    }
+
+    // if shutting down and empty → exit
+    if (buffer->count == 0 && buffer->shutting_down) {
+        pthread_mutex_unlock(&buffer->mutex);
+        return -1;
+    }
+
+    // remove item
+    *item = buffer->items[buffer->head];
+    buffer->head = (buffer->head + 1) % LOG_BUFFER_CAPACITY;
+    buffer->count--;
+
+    // signal producer space is available
+    pthread_cond_signal(&buffer->not_full);
+
+    pthread_mutex_unlock(&buffer->mutex);
+    return 0;
 }
 
 /*
@@ -321,7 +415,43 @@ int bounded_buffer_pop(bounded_buffer_t *buffer, log_item_t *item)
  */
 void *logging_thread(void *arg)
 {
-    (void)arg;
+    supervisor_ctx_t *ctx = (supervisor_ctx_t *)arg;
+    log_item_t item;
+
+    while (1) {
+
+        // get log item from buffer
+        if (bounded_buffer_pop(&ctx->log_buffer, &item) < 0) {
+            break; // shutdown
+        }
+
+        // create logs directory if not exists
+        mkdir(LOG_DIR, 0777);
+        
+        // open file in append mode
+        // Safety: force null-termination in case strncpy filled the buffer
+        // completely without adding a '\0' at the end
+        item.container_id[sizeof(item.container_id) - 1] = '\0';
+
+
+        // create file path: logs/<id>.log
+        char filepath[PATH_MAX];
+        snprintf(filepath, sizeof(filepath), "%s/%s.log",
+                 LOG_DIR, item.container_id);
+
+        // open file in append mode
+        int fd = open(filepath, O_WRONLY | O_CREAT | O_APPEND, 0666);
+        if (fd < 0) {
+            perror("open log file failed");
+            continue;
+        }
+
+        // write log data
+        write(fd, item.data, item.length);
+
+        close(fd);
+    }
+
     return NULL;
 }
 
@@ -338,7 +468,46 @@ void *logging_thread(void *arg)
  */
 int child_fn(void *arg)
 {
-    (void)arg;
+    // get config passed from parent
+    child_config_t *config = (child_config_t *)arg;
+
+    // set hostname (just for isolation demo)
+    sethostname("container", 9);
+
+    // change root filesystem
+    if (chroot(config->rootfs) < 0) {
+        perror("chroot failed");
+        return 1;
+    }
+
+    // move to root directory inside container
+    if (chdir("/") < 0) {
+        perror("chdir failed");
+        return 1;
+    }
+
+    // mount /proc so commands like ps work
+    if (mount("proc", "/proc", "proc", 0, NULL) < 0) {
+        perror("mount /proc failed");
+        return 1;
+    }
+
+    // execute the given command (like /bin/sh)
+    char *args[] = {config->command, NULL};
+    
+    // redirect stdout to pipe
+    dup2(config->log_write_fd, STDOUT_FILENO);
+
+    // redirect stderr to same pipe
+    dup2(config->log_write_fd, STDERR_FILENO);
+
+    // close original fd after duplication
+    close(config->log_write_fd);
+
+    execvp(args[0], args);
+
+    // only runs if exec fails
+    perror("exec failed");
     return 1;
 }
 
@@ -390,6 +559,7 @@ int unregister_from_monitor(int monitor_fd, const char *container_id, pid_t host
 static int run_supervisor(const char *rootfs)
 {
     supervisor_ctx_t ctx;
+    global_ctx = &ctx;  // so signal handler can access containers
     int rc;
 
     memset(&ctx, 0, sizeof(ctx));
@@ -410,6 +580,9 @@ static int run_supervisor(const char *rootfs)
         pthread_mutex_destroy(&ctx.metadata_lock);
         return 1;
     }
+    
+    // start logging thread
+    pthread_create(&ctx.logger_thread, NULL, logging_thread, &ctx);
 
     /*
      * TODO:
@@ -419,8 +592,232 @@ static int run_supervisor(const char *rootfs)
      *   4) spawn the logger thread
      *   5) enter the supervisor event loop
      */
-    fprintf(stderr, "Supervisor mode not implemented yet for base-rootfs: %s\n", rootfs);
+      printf("Supervisor started with rootfs: %s\n", rootfs);
 
+    // create FIFO for communication
+    unlink("/tmp/engine_fifo");
+
+    // Supervisor runs as root, but CLI runs as normal user, so FIFO permissions must allow cross-user communication
+    if (mkfifo("/tmp/engine_fifo", 0666) < 0 && errno != EEXIST) {
+        perror("mkfifo");
+        return 1;
+    }
+
+    // explicitly set permissions using chmod if needed
+    chmod("/tmp/engine_fifo", 0666);
+
+    int fd = open("/tmp/engine_fifo", O_RDONLY);
+    if (fd < 0) {
+        perror("open fifo");
+        return 1;
+    }
+
+    char buffer[256];
+    signal(SIGCHLD, handle_sigchld);
+    
+    // open kernel monitor device
+    ctx.monitor_fd = open("/dev/container_monitor", O_RDWR);
+    if (ctx.monitor_fd < 0) {
+        perror("failed to open monitor device");
+    }
+
+    while (1) {
+        int n = read(fd, buffer, sizeof(buffer) - 1);
+        if (n > 0) {
+            buffer[n] = '\0';
+            // parse incoming command
+            int kind;
+            char id[50], rootfs[200], cmd[200];
+
+            // simple parsing (since we sent space-separated values)
+            sscanf(buffer, "%d %s %s %s", &kind, id, rootfs, cmd);
+
+            // check command type
+            if (kind == CMD_START) {
+
+                printf("Starting container: %s\n", id);
+
+                // allocate stack for clone
+                char *stack = malloc(STACK_SIZE);
+                if (!stack) {
+                    perror("malloc failed");
+                    continue;
+                }
+
+                // prepare child config
+                child_config_t *config = malloc(sizeof(child_config_t));
+                if (!config) {
+                    perror("malloc failed");
+                    free(stack);
+                    continue;
+                }
+
+                strcpy(config->id, id);
+                strcpy(config->rootfs, rootfs);
+                strcpy(config->command, cmd);
+
+                // flags for container isolation
+                int flags = CLONE_NEWPID | CLONE_NEWUTS | CLONE_NEWNS | SIGCHLD;
+
+                // create pipe for capturing container output
+                int pipefd[2];
+                if (pipe(pipefd) < 0) {
+                    perror("pipe failed");
+                    continue;
+                }
+                // pass write end to child
+                config->log_write_fd = pipefd[1];
+
+                // create container process
+                pid_t pid = clone(child_fn, stack + STACK_SIZE, flags, config);
+
+                if (pid < 0) {
+                    perror("clone failed");
+                    free(stack);
+                    free(config);
+                    continue;
+                }
+                
+                // close write end in parent
+                close(pipefd[1]);
+
+                // read end will be used by supervisor
+                int read_fd = pipefd[0];
+                
+                // create producer thread to read container output
+                pthread_t producer_thread;
+
+                void *producer_fn(void *arg)
+                {
+                    // updated from -> int fd = *(int *)arg;
+                    producer_args_t *pargs = (producer_args_t *)arg;
+                    int fd = pargs->fd;
+                    
+                    char buffer[LOG_CHUNK_SIZE];
+
+                    while (1) {
+                        int n = read(fd, buffer, sizeof(buffer));
+                        if (n <= 0) break;
+
+                        log_item_t item;
+                        // changed from -> strncpy(item.container_id, id, sizeof(item.container_id));
+                        
+                        /* strncpy doesn't guarantee null termination if source fills
+                         * the buffer exactly — subtract 1 and add '\0' manually */
+                        strncpy(item.container_id, pargs->container_id, sizeof(item.container_id) - 1);
+                        item.container_id[sizeof(item.container_id) - 1] = '\0';
+                        
+                        item.length = n;
+                        memcpy(item.data, buffer, n);
+
+                        //changed from -> bounded_buffer_push(&ctx.log_buffer, &item);
+                        bounded_buffer_push(&pargs->ctx->log_buffer, &item);
+                    }
+
+                    close(fd);
+                    /* free the args struct now that we are done with it —
+                     * the parent thread must NOT free this */
+                    free(pargs);
+                    return NULL;
+                }
+
+                // start producer thread
+                //changed producer creation from -> pthread_create(&producer_thread, NULL, producer_fn, &read_fd);
+                producer_args_t *pargs = malloc(sizeof(producer_args_t));
+                pargs->fd = read_fd;
+                pargs->ctx = &ctx;
+                
+                /* use strncpy with explicit null-termination instead of strcpy
+                 * to avoid overflow if id is longer than the buffer */
+                strncpy(pargs->container_id, id, sizeof(pargs->container_id) - 1);
+                pargs->container_id[sizeof(pargs->container_id) - 1] = '\0';
+
+                pthread_create(&producer_thread, NULL, producer_fn, pargs);
+                
+
+                printf("Container %s started with PID %d\n", id, pid);
+                // register this container with kernel module
+                if (ctx.monitor_fd >= 0) {
+                    if (register_with_monitor(ctx.monitor_fd,
+                                              id,
+                                              pid,
+                                              DEFAULT_SOFT_LIMIT,
+                                              DEFAULT_HARD_LIMIT) < 0) {
+                        perror("monitor register failed");
+                    }
+                }
+                // create a new container record
+                container_record_t *new_container = malloc(sizeof(container_record_t));
+                if (!new_container) {
+                    perror("malloc failed");
+                    continue;
+                }
+
+                // fill details
+                strcpy(new_container->id, id);
+                new_container->host_pid = pid;
+                new_container->started_at = time(NULL);
+                new_container->state = CONTAINER_RUNNING;
+
+                // insert at beginning of linked list (simple approach)
+                pthread_mutex_lock(&ctx.metadata_lock);
+
+                new_container->next = ctx.containers;
+                ctx.containers = new_container;
+
+                pthread_mutex_unlock(&ctx.metadata_lock);
+            }
+            else if (kind == CMD_PS) {
+
+                pthread_mutex_lock(&ctx.metadata_lock);
+
+                container_record_t *curr = ctx.containers;
+
+                printf("----- Containers -----\n");
+
+                while (curr) {
+                    printf("ID: %s | PID: %d | State: %s\n",
+                           curr->id,
+                           curr->host_pid,
+                           state_to_string(curr->state));
+                    curr = curr->next;
+                }
+
+                pthread_mutex_unlock(&ctx.metadata_lock);
+            }
+            else if (kind == CMD_STOP) {
+
+                pthread_mutex_lock(&ctx.metadata_lock);
+
+                container_record_t *curr = ctx.containers;
+
+                while (curr) {
+                    if (strcmp(curr->id, id) == 0) {
+
+                        printf("Stopping container: %s (PID %d)\n",
+                               curr->id, curr->host_pid);
+
+                        // send SIGTERM (graceful stop)
+                        kill(curr->host_pid, SIGTERM);
+
+                        curr->state = CONTAINER_STOPPED;
+
+                        break;
+                    }
+                    curr = curr->next;
+                }
+
+                if (!curr) {
+                    printf("Container not found: %s\n", id);
+                }
+
+                pthread_mutex_unlock(&ctx.metadata_lock);
+            }
+            else {
+                printf("Unknown command\n");
+            }
+        }
+    }
     bounded_buffer_begin_shutdown(&ctx.log_buffer);
     bounded_buffer_destroy(&ctx.log_buffer);
     pthread_mutex_destroy(&ctx.metadata_lock);
@@ -437,9 +834,28 @@ static int run_supervisor(const char *rootfs)
  */
 static int send_control_request(const control_request_t *req)
 {
-    (void)req;
-    fprintf(stderr, "Control-plane client path not implemented.\n");
-    return 1;
+    // open FIFO in write mode
+    int fd = open("/tmp/engine_fifo", O_WRONLY);
+    if (fd < 0) {
+        perror("open fifo failed");
+        return 1;
+    }
+
+    char buffer[256];
+
+    // convert request into simple string (easy parsing)
+    // format: start alpha ./rootfs-alpha /bin/sh
+    snprintf(buffer, sizeof(buffer), "%d %s %s %s",
+             req->kind,
+             req->container_id,
+             req->rootfs,
+             req->command);
+
+    // send command to supervisor
+    write(fd, buffer, strlen(buffer));
+
+    close(fd);
+    return 0;
 }
 
 static int cmd_start(int argc, char *argv[])
