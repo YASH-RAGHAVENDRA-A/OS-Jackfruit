@@ -1,111 +1,91 @@
-# Multi-Container Runtime
+OS-Jackfruit: Supervised Multi-Container Runtime
+1. Team Information
+Pranav Shashikiran Atreya - PES2UG24CS912
+Yash Raghavendra A - PES2UG24CS913
+Course: UE24CS242B - Operating Systems (4th Semester)
+2. Architecture Overview
+OS-Jackfruit is a lightweight, multi-container runtime built in C. It features a persistent user-space supervisor daemon that manages isolated child processes, coupled with a custom Linux Kernel Module (LKM) for real-time memory enforcement.
 
-A lightweight Linux container runtime in C with a long-running supervisor and a kernel-space memory monitor.
+Core Capabilities:
 
-Read [`project-guide.md`](project-guide.md) for the full project specification.
-
----
-
-## Getting Started
-
-### 1. Fork the Repository
-
-1. Go to [github.com/shivangjhalani/OS-Jackfruit](https://github.com/shivangjhalani/OS-Jackfruit)
-2. Click **Fork** (top-right)
-3. Clone your fork:
-
-```bash
-git clone https://github.com/<your-username>/OS-Jackfruit.git
-cd OS-Jackfruit
-```
-
-### 2. Set Up Your VM
-
-You need an **Ubuntu 22.04 or 24.04** VM with **Secure Boot OFF**. WSL will not work.
-
-Install dependencies:
-
-```bash
-sudo apt update
-sudo apt install -y build-essential linux-headers-$(uname -r)
-```
-
-### 3. Run the Environment Check
-
-```bash
-cd boilerplate
-chmod +x environment-check.sh
-sudo ./environment-check.sh
-```
-
-Fix any issues reported before moving on.
-
-### 4. Prepare the Root Filesystem
-
-```bash
-mkdir rootfs-base
-wget https://dl-cdn.alpinelinux.org/alpine/v3.20/releases/x86_64/alpine-minirootfs-3.20.3-x86_64.tar.gz
-tar -xzf alpine-minirootfs-3.20.3-x86_64.tar.gz -C rootfs-base
-
-# Make one writable copy per container you plan to run
-cp -a ./rootfs-base ./rootfs-alpha
-cp -a ./rootfs-base ./rootfs-beta
-```
-
-Do not commit `rootfs-base/` or `rootfs-*` directories to your repository.
-
-### 5. Understand the Boilerplate
-
-The `boilerplate/` folder contains starter files:
-
-| File                   | Purpose                                             |
-| ---------------------- | --------------------------------------------------- |
-| `engine.c`             | User-space runtime and supervisor skeleton          |
-| `monitor.c`            | Kernel module skeleton                              |
-| `monitor_ioctl.h`      | Shared ioctl command definitions                    |
-| `Makefile`             | Build targets for both user-space and kernel module |
-| `cpu_hog.c`            | CPU-bound test workload                             |
-| `io_pulse.c`           | I/O-bound test workload                             |
-| `memory_hog.c`         | Memory-consuming test workload                      |
-| `environment-check.sh` | VM environment preflight check                      |
-
-Use these as your starting point. You are free to restructure the repository however you want — the submission requirements are listed in the project guide.
-
-### 6. Build and Verify
-
-```bash
-cd boilerplate
+Process Isolation: Achieved via clone() system calls utilizing CLONE_NEWPID, CLONE_NEWUTS, and CLONE_NEWNS.
+Filesystem Isolation: Implemented via chroot() to trap containers within specific rootfs directory trees.
+Concurrent Logging: A thread-safe, bounded-buffer producer-consumer pipeline capturing container stdout/stderr without data loss.
+Kernel Memory Enforcement: An LKM that tracks Resident Set Size (RSS) and enforces configurable Soft (Warning) and Hard (SIGKILL) memory limits.
+3. Build, Load, and Run Instructions
+Environment Prerequisites
+Ubuntu 22.04 or 24.04 VM
+Secure Boot OFF (Required for loading the Kernel Module)
+Linux Headers installed (sudo apt install linux-headers-$(uname -r))
+Build & Initialization
+# Compile the user-space engine and kernel module
 make
-```
 
-If this compiles without errors, your environment is ready.
+# Insert the memory monitor into the kernel
+sudo insmod monitor.ko
 
-### 7. GitHub Actions Smoke Check
+# Verify the kernel device is active
+ls -l /dev/container_monitor
+Execution (Two-Terminal Setup)
+Terminal 1: The Supervisor Daemon
 
-Your fork will inherit a minimal GitHub Actions workflow from this repository.
+# Start the long-running supervisor
+sudo ./engine supervisor ../rootfs-base
+Terminal 2: The CLI Client
 
-That workflow only performs CI-safe checks:
+# Launch containers with isolated filesystems
+sudo ./engine start alpha ../rootfs-alpha /bin/sh
+sudo ./engine start beta ../rootfs-beta /bin/sh
 
-- `make -C boilerplate ci`
-- user-space binary compilation (`engine`, `memory_hog`, `cpu_hog`, `io_pulse`)
-- `./boilerplate/engine` with no arguments must print usage and exit with a non-zero status
+# View tracked container metadata (PIDs, State)
+sudo ./engine ps
 
-The CI-safe build command is:
+# Run a workload and view bounded-buffer logs
+sudo ./engine start gamma ../rootfs-alpha /cpu_hog
+cat logs/gamma.log
 
-```bash
-make -C boilerplate ci
-```
+# Stop containers
+sudo ./engine stop alpha
+sudo ./engine stop beta
+Clean Teardown
+# Kill the supervisor process
+sudo pkill engine
 
-This smoke check does not test kernel-module loading, supervisor runtime behavior, or container execution.
+# Unload the kernel module
+sudo rmmod monitor
 
----
+# Clean build artifacts
+make clean
+4. Engineering Analysis
+Isolation Mechanisms
+Our runtime achieves process and filesystem isolation by leveraging Linux namespaces via the clone() system call. We utilize CLONE_NEWPID to give the container its own isolated process ID tree (where the container's init process is PID 1), CLONE_NEWUTS for hostname isolation, and CLONE_NEWNS for mount namespace isolation. Filesystem isolation is enforced using chroot(), trapping the process inside a specific rootfs directory so it cannot access the host's root filesystem. Despite this user-space isolation, all containers still share the host's underlying OS kernel and hardware resources.
 
-## What to Do Next
+Supervisor and Process Lifecycle
+A long-running parent supervisor is critical for maintaining persistent state and metadata across multiple ephemeral containers. When a start command is received, the supervisor uses clone() to spawn a child process. The supervisor tracks the child's host PID, limits, and state in a thread-safe metadata structure. When a container terminates, the supervisor handles the SIGCHLD signal to reap the process, preventing resource leaks and zombie processes (verified via ps aux | grep defunct).
 
-Read [`project-guide.md`](project-guide.md) end to end. It contains:
+IPC, Threads, and Synchronization
+This system relies on two distinct IPC mechanisms operating simultaneously:
 
-- The six implementation tasks (multi-container runtime, CLI, logging, kernel monitor, scheduling experiments, cleanup)
-- The engineering analysis you must write
-- The exact submission requirements, including what your `README.md` must contain (screenshots, analysis, design decisions)
+Control Path (CLI to Supervisor): We utilized Unix Domain Sockets (/tmp/mini_runtime.sock) to pass control_request_t structs bi-directionally.
+Logging Path (Container to Supervisor): We use anonymous pipes (pipe()).
+To prevent race conditions when multiple containers write logs simultaneously, we implemented a Bounded-Buffer synchronization model. Producer threads read from the pipes and use pthread_mutex_lock alongside pthread_cond_wait to block insertion if the buffer is full. A Consumer thread safely pops these items and writes them to disk, ensuring no log lines are dropped or interleaved.
 
-Your fork's `README.md` should be replaced with your own project documentation as described in the submission package section of the project guide. (As in get rid of all the above content and replace with your README.md)
+Memory Management and Enforcement
+The kernel module tracks the Resident Set Size (RSS), which measures the exact amount of physical RAM currently allocated to a process, ignoring swapped memory.
+
+Soft Limits act as a diagnostic threshold, emitting a KERN_WARNING to dmesg without interrupting the process.
+Hard Limits act as a strict safety boundary; exceeding it triggers a SIGKILL directly from kernel space. This enforcement must reside in kernel space rather than user space because the kernel has direct, un-blockable access to the task_struct and mm_struct, allowing it to instantly terminate a rogue process before it causes a system-wide Out-Of-Memory (OOM) panic.
+Scheduling Behavior
+Linux uses the Completely Fair Scheduler (CFS). In our experiments, we launched two cpu_hog processes simultaneously. By assigning one container a higher priority (nice value of -5) and the other a lower priority (nice value of 10), the CFS allocated a larger proportion of CPU timeslices to the higher-priority process. Consequently, the -5 nice container accumulated CPU cycles significantly faster than the 10 nice container, demonstrating the scheduler's weighting mechanism for fairness and throughput.
+
+5. Design Decisions and Tradeoffs
+CLI IPC Mechanism: Unix Domain Sockets vs FIFOs
+
+Decision: We chose Unix Domain Sockets over Named Pipes (FIFOs) for the CLI-to-Supervisor communication.
+Tradeoff: Sockets require more boilerplate code for binding and connecting compared to a simple FIFO file.
+Justification: Sockets allow for bidirectional communication, enabling the supervisor to send a confirmation status and message back to the CLI client natively.
+Kernel Synchronization: Mutex vs Spinlock
+
+Decision: We used a DEFINE_MUTEX instead of a spinlock to protect the kernel's linked list of monitored containers.
+Tradeoff: A mutex can put the thread to sleep, incurring context-switching overhead, whereas a spinlock is faster for extremely short critical sections.
+Justification: Reading the RSS involves calling get_mm_rss(), which is a slightly heavier operation. Using a mutex ensures we do not burn CPU cycles spinning if the lock is held, which is safer for a periodic timer callback running alongside ioctl registrations.
